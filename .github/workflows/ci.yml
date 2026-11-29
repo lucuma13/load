@@ -25,12 +25,12 @@ jobs:
         with:
           config_data: "{extends: default, rules: {line-length: {max: 120, level: warning}, comments: {min-spaces-from-content: 1}}}"
       - name: Validate GitHub workflow schemas
-        uses: dsanders11/json-schema-validate-action@eddf079f55830cc9a916a3c512ba9086240d2fea # v2.0.0
+        uses: dsanders11/json-schema-validate-action@84d2b7a85aed7c0c3323b764e6f10bfa59d5c17b # v2.2.0
         with:
           schema: https://json.schemastore.org/github-workflow.json
           files: .github/workflows/**.yml
       - name: Audit CI workflows (zizmor)
-        uses: zizmorcore/zizmor-action@192e21d79ab29983730a13d1382995c2307fbcaa # v0.5.7
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           advanced-security: false
   # Test & Lint (macOS side)
@@ -42,9 +42,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Node.js
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 26.3
+          node-version: 26.13
           cache: npm
       - name: Install dependencies
         run: npm ci
@@ -56,6 +56,25 @@ jobs:
           scandir: ./src
       - name: Run tests
         run: npm run test:ci
+  # Test & Lint (Linux side)
+  linux-bats:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26.13
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Syntax check
+        run: npm run check
+      - name: Run Linux tests
+        run: npx bats --filter-tags '!live' tests/load-linux.bats
   # Test & Lint (Windows side)
   windows-pester:
     runs-on: windows-latest
@@ -86,13 +105,13 @@ jobs:
           output: psa-tests.sarif
       - name: Upload src SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@c35d1b164463ee62a100735382aaaa525c5d3496 # codeql-bundle-v2.25.6
+        uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
         with:
           sarif_file: psa-src.sarif
           category: psa-src
       - name: Upload tests SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@c35d1b164463ee62a100735382aaaa525c5d3496 # codeql-bundle-v2.25.6
+        uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
         with:
           sarif_file: psa-tests.sarif
           category: psa-tests
