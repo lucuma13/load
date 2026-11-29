@@ -1,4 +1,4 @@
-`load` is a personal script to load my frequently used apps and preferences in a new machine.
+`load` is a personal script to load my frequently used apps and preferences in a new workstation.
 
 ### 🍏 macOS
 
@@ -18,6 +18,12 @@ $f="$env:TEMP\load-win.ps1"; Invoke-WebRequest -Uri "https://raw.githubuserconte
 ```
 
 Bare command runs on --fast mode first, then pauses before continuing into --full. --dry-run and --mse are also available.
+
+### 🐧 Linux
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/lucuma13/load/main/src/load-linux.sh)
+```
 
 ### macOS 🍎
 
