@@ -35,10 +35,10 @@ teardown() {
   assert_output 'main "$@"'
 }
 
-# The bare (auto) run and --fast execute only run_fast; every privileged step lives
-# in run_slow. Guard that run_fast escalates nothing, so the quick pass never blocks
-# on a sudo prompt - especially under the unattended auto hand-off. Parses the
-# function body from the script text (col-0 '}' closes the function).
+# --fast executes only run_fast; every privileged step lives in run_slow. Guard
+# that run_fast escalates nothing, so the quick pass never blocks on a sudo
+# prompt. Parses the function body from the script text (col-0 '}' closes the
+# function).
 @test "run_fast performs no sudo (the fast pass needs no root)" {
   run awk '/^run_fast\(\) \{/{c=1} c{print} c&&/^\}/{exit}' "$DIR/../src/load-mac.sh"
   assert_output --partial 'defaults write com.apple.dock' # guard: body actually captured
@@ -396,16 +396,165 @@ strip_forced() {
 @test "resolve_mode parses flags" {
   run resolve_mode --fast
   assert_output 'fast'
-  run resolve_mode --full
-  assert_output 'full'
   run resolve_mode --dry-run
   assert_output 'dryrun'
   run resolve_mode
   assert_output ''
-  run resolve_mode --full --dry-run
-  assert_output 'full dryrun'
+  run resolve_mode --fast --dry-run
+  assert_output 'fast dryrun'
   run resolve_mode foo
   assert_output ''
+  # --full is gone: the bare command is the full run. Passed out of habit, it is
+  # ignored like any other unknown argument, so the run is still the full one.
+  run resolve_mode --full
+  assert_output ''
+}
+
+# The bare command used to run the fast pass, then stop and wait for a key
+# before the installs. It now runs straight through as the full run.
+@test "main never waits on the terminal" {
+  run awk '/^main\(\) \{/{c=1} c{print} c&&/^\}/{exit}' "$DIR/../src/load-mac.sh"
+  assert_output --partial 'run_slow' # guard: body actually captured
+  refute_output --partial 'read -'
+  refute_output --partial '/dev/tty'
+}
+
+@test "there is no --full flag: FULL is simply not --fast" {
+  run grep -n -e '--full' "$DIR/../src/load-mac.sh"
+  assert_output ''
+  run grep -c -x -F '$FAST && FULL=false' "$DIR/../src/load-mac.sh"
+  assert_output '1'
+}
+
+# Under `set -o pipefail`, `cmd | grep -q` fails when grep finds its match and
+# exits while cmd still has output to write: cmd dies of SIGPIPE and its 141
+# becomes the pipeline's status, so a match reads as "not there". shellcheck
+# 0.12 reports the shape as SC2337. These checks read from a redirect instead;
+# the stand-in below keeps writing long after the line that matches.
+@test "uv_installed is right when uv has more to say after the match (pipefail)" {
+  uv() {
+    echo "triplecheck v2.1.0"
+    yes "- filler" | head -n 200000
+  }
+  set -o pipefail
+  uv_installed triplecheck
+}
+
+# On a repeat run started from a shell that has not loaded its rc files yet,
+# `uv tool update-shell` exits 2 with "… is not in PATH, but the <Shell>
+# configuration files are already up-to-date". Nothing is wrong and nothing is
+# left to do, so that one message is dropped; any other failure still shows.
+fake_uv() { # <exit code> <message> — a stand-in uv that prints <message> to stderr
+  printf '%s' "$2" >"$BATS_TEST_TMPDIR/uv.msg"
+  printf '#!/bin/bash\n[ -s "$0.msg" ] && { cat "$0.msg"; echo; } >&2\nexit %s\n' "$1" >"$BATS_TEST_TMPDIR/uv"
+  chmod +x "$BATS_TEST_TMPDIR/uv"
+}
+
+@test "uv_update_shell drops uv's 'already up-to-date' complaint" {
+  fake_uv 2 'error: The executable directory `/home/me/.local/bin` is not in PATH, but the Bash configuration files are already up-to-date'
+  run uv_update_shell "$BATS_TEST_TMPDIR/uv"
+  assert_success
+  assert_output ''
+}
+
+@test "uv_update_shell still shows any other failure, without failing the run" {
+  fake_uv 2 'error: Failed to update the shell configuration'
+  run uv_update_shell "$BATS_TEST_TMPDIR/uv"
+  assert_success
+  assert_output 'error: Failed to update the shell configuration'
+}
+
+@test "uv_update_shell is silent when uv succeeds" {
+  fake_uv 0 ''
+  run uv_update_shell "$BATS_TEST_TMPDIR/uv"
+  assert_success
+  assert_output ''
+}
+
+@test "run_slow updates the shell through uv_update_shell" {
+  run awk '/^run_slow\(\) \{/{c=1} c{print} c&&/^\}/{exit}' "$DIR/../src/load-mac.sh"
+  assert_output --partial 'uv_update_shell'
+  refute_output --partial 'tool update-shell --quiet'
+}
+
+# With no controlling terminal (CI, cron, a one-shot `ssh host cmd`) /dev/tty
+# still exists as a device node, so testing for the node let the hand-off go on
+# to a prompt and an `su` whose redirects both failed with a raw "Device not
+# configured", after which the caller reported an admin install that "didn't
+# finish cleanly". It is the clean skip (2) instead. su and the admin lookup are
+# stubbed: nothing here may really switch user. The fork + setsid gives the
+# child no controlling terminal wherever the tests themselves are run from.
+@test "run_machine_via_admin skips cleanly without a controlling terminal" {
+  run perl -MPOSIX -e 'if (my $p = fork) { waitpid($p, 0); exit($? >> 8) } setsid(); exec @ARGV' \
+    bash -c "LOAD_LIB=1 source '$DIR/../src/load-mac.sh'; su() { echo SU-CALLED; }; brew_admin_owner() { echo someadmin; }; run_machine_via_admin; echo \"rc=\$?\""
+  assert_output 'rc=2'
+}
+
+# A run that ended with installs still listed as to do used to sign off "You're
+# ready to roll!" all the same. The sign-off now follows the checklist: every 🚀
+# line it prints is counted, and success is claimed only when there were none.
+@test "would_run counts the lines the checklist still lists as to do" {
+  CHECKLIST_TODO=0
+  would_run "one" >/dev/null
+  would_run "two" >/dev/null
+  [ "$CHECKLIST_TODO" -eq 2 ]
+}
+
+@test "the sign-off only claims success when the checklist left nothing to do" {
+  # would_run is also a progress line during the run, so each checklist has to
+  # start its own count.
+  run awk '/^checklist\(\) \{/{c=1} c{print} c&&/^\}/{exit}' "$DIR/../src/load-mac.sh"
+  assert_output --partial 'CHECKLIST_TODO=0'
+  run awk '/^main\(\) \{/{c=1} c{print} c&&/^\}/{exit}' "$DIR/../src/load-mac.sh"
+  local body="$output" gate ready
+  gate="$(printf '%s\n' "$body" | grep -n 'if \[ "\$CHECKLIST_TODO" -gt 0 \]; then' | cut -d: -f1)"
+  ready="$(printf '%s\n' "$body" | grep -n "You're ready to roll" | cut -d: -f1)"
+  [ -n "$gate" ] || fail "main() does not consult the checklist's count"
+  [ -n "$ready" ] || fail "guard: the success line was not found in main()"
+  [ "$gate" -lt "$ready" ] || fail "the success line is printed before the count is consulted"
+  [ "$(printf '%s\n' "$body" | sed -n "$((ready - 1))p" | tr -d ' ')" = else ] ||
+    fail "the success line is not in the else branch of the count check"
+}
+
+# The checklist takes Homebrew, Pro Video Formats and Audacity from preflight,
+# which runs before the installs. Left as they were, the summary of a first run
+# on a fresh Mac listed everything that run had just installed as still to do,
+# and Audacity as "not installed" right after installing and configuring it.
+@test "refresh_install_state picks up what the run just installed" {
+  BREW_OK=false
+  PVF_OK=false
+  AUDACITY_OK=false
+  brew() { :; }
+  pkgutil() { return 0; }
+  audacity_present() { return 0; }
+  refresh_install_state
+  [ "$BREW_OK" = true ]
+  [ "$PVF_OK" = true ]
+  [ "$AUDACITY_OK" = true ]
+}
+
+@test "refresh_install_state leaves a missing install as missing, without failing" {
+  BREW_OK=false
+  PVF_OK=false
+  AUDACITY_OK=false
+  pkgutil() { return 1; }
+  audacity_present() { return 1; }
+  # A PATH with no Homebrew on it. The bare call is the assertion that it
+  # returns 0: main() runs under set -e, where a failing status would end the run.
+  PATH=/usr/bin:/bin refresh_install_state
+  [ "$BREW_OK" = false ]
+  [ "$PVF_OK" = false ]
+  [ "$AUDACITY_OK" = false ]
+}
+
+@test "main re-reads the install state before the summary checklist" {
+  run awk '/^main\(\) \{/{c=1} c{print} c&&/^\}/{exit}' "$DIR/../src/load-mac.sh"
+  local body="$output" refresh summary
+  refresh="$(printf '%s\n' "$body" | grep -n '^  refresh_install_state$' | cut -d: -f1)"
+  summary="$(printf '%s\n' "$body" | grep -n '^  checklist$' | cut -d: -f1)"
+  [ -n "$refresh" ] || fail "main() never calls refresh_install_state"
+  [ -n "$summary" ] || fail "guard: the summary checklist call was not found in main()"
+  [ "$refresh" -lt "$summary" ] || fail "the install state is re-read after the summary"
 }
 
 @test "premiere_set_media_cache sets FolderPath, preserves DatabasePath" {

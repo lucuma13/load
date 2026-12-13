@@ -25,16 +25,144 @@ setup() {
 @test "resolve_mode parses flags" {
   run resolve_mode --fast
   assert_output 'fast'
-  run resolve_mode --full
-  assert_output 'full'
   run resolve_mode --dry-run
   assert_output 'dryrun'
   run resolve_mode
   assert_output ''
-  run resolve_mode --full --dry-run
-  assert_output 'full dryrun'
+  run resolve_mode --fast --dry-run
+  assert_output 'fast dryrun'
   run resolve_mode foo
   assert_output ''
+  # --full is gone: the bare command is the full run. Passed out of habit, it is
+  # ignored like any other unknown argument, so the run is still the full one.
+  run resolve_mode --full
+  assert_output ''
+}
+
+# The bare command used to run the fast pass, then stop and wait for a key
+# before the installs. It now runs straight through as the full run.
+@test "main never waits on the terminal" {
+  run awk '/^main\(\) \{/{c=1} c{print} c&&/^\}/{exit}' "$DIR/../src/load-linux.sh"
+  assert_output --partial 'run_slow' # guard: body actually captured
+  refute_output --partial 'read -'
+  refute_output --partial '/dev/tty'
+}
+
+@test "there is no --full flag: FULL is simply not --fast" {
+  run grep -n -e '--full' "$DIR/../src/load-linux.sh"
+  assert_output ''
+  run grep -c -x -F '$FAST && FULL=false' "$DIR/../src/load-linux.sh"
+  assert_output '1'
+}
+
+# Under `set -o pipefail`, `cmd | grep -q` fails when grep finds its match and
+# exits while cmd still has output to write: cmd dies of SIGPIPE and its 141
+# becomes the pipeline's status, so a match reads as "not there". shellcheck
+# 0.12 reports the shape as SC2337. These checks read from a redirect instead;
+# the stand-in below keeps writing long after the line that matches.
+@test "uv_installed is right when uv has more to say after the match (pipefail)" {
+  uv() {
+    echo "triplecheck v2.1.0"
+    yes "- filler" | head -n 200000
+  }
+  set -o pipefail
+  uv_installed triplecheck
+}
+
+@test "has_gschema is right when the match is far from the end of the list (pipefail)" {
+  gsettings() { :; }
+  GSCHEMAS_CACHE="org.gnome.desktop.session
+$(yes org.example.filler | head -n 200000)"
+  set -o pipefail
+  has_gschema org.gnome.desktop.session
+}
+
+@test "parse_downloads_sort is right when gio prints more after the match (pipefail)" {
+  local info="  metadata::nautilus-icon-view-sort-by: date_modified
+  metadata::nautilus-icon-view-sort-reversed: true
+$(yes '  metadata::filler: x' | head -n 200000)"
+  set -o pipefail
+  parse_downloads_sort "$info"
+}
+
+# On a repeat run started from a shell that has not loaded its rc files yet,
+# `uv tool update-shell` exits 2 with "… is not in PATH, but the <Shell>
+# configuration files are already up-to-date". Nothing is wrong and nothing is
+# left to do, so that one message is dropped; any other failure still shows.
+fake_uv() { # <exit code> <message> — a stand-in uv that prints <message> to stderr
+  printf '%s' "$2" >"$BATS_TEST_TMPDIR/uv.msg"
+  printf '#!/bin/bash\n[ -s "$0.msg" ] && { cat "$0.msg"; echo; } >&2\nexit %s\n' "$1" >"$BATS_TEST_TMPDIR/uv"
+  chmod +x "$BATS_TEST_TMPDIR/uv"
+}
+
+@test "uv_update_shell drops uv's 'already up-to-date' complaint" {
+  fake_uv 2 'error: The executable directory `/home/me/.local/bin` is not in PATH, but the Bash configuration files are already up-to-date'
+  run uv_update_shell "$BATS_TEST_TMPDIR/uv"
+  assert_success
+  assert_output ''
+}
+
+@test "uv_update_shell still shows any other failure, without failing the run" {
+  fake_uv 2 'error: Failed to update the shell configuration'
+  run uv_update_shell "$BATS_TEST_TMPDIR/uv"
+  assert_success
+  assert_output 'error: Failed to update the shell configuration'
+}
+
+@test "uv_update_shell is silent when uv succeeds" {
+  fake_uv 0 ''
+  run uv_update_shell "$BATS_TEST_TMPDIR/uv"
+  assert_success
+  assert_output ''
+}
+
+@test "run_slow updates the shell through uv_update_shell" {
+  run awk '/^run_slow\(\) \{/{c=1} c{print} c&&/^\}/{exit}' "$DIR/../src/load-linux.sh"
+  assert_output --partial 'uv_update_shell'
+  refute_output --partial 'tool update-shell --quiet'
+}
+
+# A run that ended with installs still listed as to do used to sign off "You're
+# ready to roll!" all the same. The sign-off now follows the checklist: every 🚀
+# line it prints is counted, and success is claimed only when there were none.
+@test "would_run counts the lines the checklist still lists as to do" {
+  CHECKLIST_TODO=0
+  would_run "one" >/dev/null
+  would_run "two" >/dev/null
+  [ "$CHECKLIST_TODO" -eq 2 ]
+}
+
+@test "the sign-off only claims success when the checklist left nothing to do" {
+  # would_run is also a progress line during the run, so each checklist has to
+  # start its own count.
+  run awk '/^checklist\(\) \{/{c=1} c{print} c&&/^\}/{exit}' "$DIR/../src/load-linux.sh"
+  assert_output --partial 'CHECKLIST_TODO=0'
+  run awk '/^main\(\) \{/{c=1} c{print} c&&/^\}/{exit}' "$DIR/../src/load-linux.sh"
+  local body="$output" gate ready
+  gate="$(printf '%s\n' "$body" | grep -n 'if \[ "\$CHECKLIST_TODO" -gt 0 \]; then' | cut -d: -f1)"
+  ready="$(printf '%s\n' "$body" | grep -n "You're ready to roll" | cut -d: -f1)"
+  [ -n "$gate" ] || fail "main() does not consult the checklist's count"
+  [ -n "$ready" ] || fail "guard: the success line was not found in main()"
+  [ "$gate" -lt "$ready" ] || fail "the success line is printed before the count is consulted"
+  [ "$(printf '%s\n' "$body" | sed -n "$((ready - 1))p" | tr -d ' ')" = else ] ||
+    fail "the success line is not in the else branch of the count check"
+}
+
+# /dev/tty exists as a device node even when the process has no controlling
+# terminal (CI, cron, a one-shot `ssh host cmd`), so testing for the node let the
+# sudo prompt's redirect fail with a raw "No such device or address" ahead of
+# the real warning. The fork + setsid gives the child no controlling terminal
+# wherever the tests themselves are run from.
+@test "tty_usable is false, and silent, without a controlling terminal" {
+  run perl -MPOSIX -e 'if (my $p = fork) { waitpid($p, 0); exit($? >> 8) } setsid(); exec @ARGV' \
+    bash -c "LOAD_LIB=1 source '$DIR/../src/load-linux.sh'; tty_usable; echo \"rc=\$?\""
+  assert_output 'rc=1'
+}
+
+@test "the sudo prompt is only attempted when a terminal can be opened" {
+  run awk '/^run_slow\(\) \{/{c=1} c{print} c&&/^\}/{exit}' "$DIR/../src/load-linux.sh"
+  assert_output --partial 'tty_usable && sudo -v <>/dev/tty'
+  refute_output --partial '[ -e /dev/tty ]'
 }
 
 @test "every AUDACITY_PREFS entry is a Section.Key=Value triple" {

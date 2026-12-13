@@ -10,6 +10,11 @@
 #   - Constrained Language Mode survival, statically (no blocked .NET is
 #     reachable while $CLM is true) and at runtime (a real CLM child shell loads
 #     and dry-runs it)
+#   - winget's captured output with the progress noise removed
+#     (Format-WingetOutput), the one-off source probe
+#     (Get-WingetSourceExitCode), a sign-off that only claims success when the
+#     checklist left nothing to do, and a bare command that is the full pass
+#     and never waits on the console
 #
 # The script is sourced with $env:LOAD_LIB so only its functions load (no
 # installer).
@@ -289,7 +294,7 @@ Describe "the elevated batch verifies what it queued" {
     }
 
     It "feeds the result to the checklist" {
-        $body | Should -Match '\$script:PKG_NOT_APPLIED' -Because "the summary must not print [done] over the warning it just printed"
+        $body | Should -Match '\$PKG_STATE\.NotApplied = \$missing' -Because "the summary must not print [done] over the warning it just printed"
         $full | Should -Match 'function Test-PkgApplied' -Because "the checklist reads the measurement through this"
         $listed = @($full -split "`r?`n" | Where-Object { $_ -match 'ok\s*=\s*\(Test-PkgReallyInstalled' })
         $listed | Should -BeNullOrEmpty -Because (
@@ -1095,17 +1100,25 @@ Describe "Constrained Language Mode static reachability" {
 
             # Add-Type and New-Object are refused outright for non-core types; a
             # static method call is refused unless the type is one of the core
-            # ones.
+            # ones. A method called on the $Host object graph is refused too:
+            # a $Host.UI.RawUI.ReadKey() keypress prompt ended a real CLM run,
+            # and this analysis - static calls only, at the time - had passed
+            # it. The host objects are not core types, so every such call is
+            # treated as blocked.
             $suspects = $ast.FindAll({ param($n)
-                    ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Static) -or
+                    ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                    ($n.Static -or $n.Expression.Extent.Text -match '^\$Host\b')) -or
                     ($n -is [System.Management.Automation.Language.CommandAst] -and
                     $n.GetCommandName() -in @('Add-Type', 'New-Object')) }, $true)
 
             foreach ($n in $suspects) {
-                if ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) {
+                if ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Static) {
                     $type = $n.Expression.TypeName.FullName
                     if ($type -match $script:clmSafeTypes) { continue }
                     $what = "$type::$($n.Member.Value)"
+                }
+                elseif ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) {
+                    $what = "$($n.Expression.Extent.Text).$($n.Member.Value)()"
                 }
                 else { $what = $n.GetCommandName() }
 
@@ -1131,6 +1144,7 @@ Describe "Constrained Language Mode static reachability" {
         @{ Name = 'an ungated New-Object'; Body = 'New-Object System.Security.Cryptography.SHA256Managed' }
         @{ Name = 'a call in the ELSE of "if (-not $CLM)"'; Body = 'if (-not $CLM) { "ok" } else { Add-Type -TypeDefinition "public class Z {}" }' }
         @{ Name = 'a violation behind an ungated function call'; Body = "function Get-Thing { [System.IO.File]::ReadAllBytes('x') }`nGet-Thing" }
+        @{ Name = 'an ungated method call on $Host'; Body = '$Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")' }
     ) {
         $canary = Join-Path $TestDrive "canary-$([guid]::NewGuid().ToString('N')).ps1"
         Set-Content -LiteralPath $canary -Encoding Ascii -Value "`$CLM = `$true`n$Body`n"
@@ -1147,6 +1161,7 @@ Describe "Constrained Language Mode static reachability" {
         @{ Name  = 'an elseif branch after an "elseif ($CLM)" skip'
             Body = "if (`$false) { 'a' } elseif (`$CLM) { 'skip' } else { [System.IO.File]::ReadAllBytes('x') }"
         }
+        @{ Name = 'a method call on $Host inside "if (-not $CLM)"'; Body = 'if (-not $CLM) { $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown") }' }
     ) {
         $canary = Join-Path $TestDrive "canary-$([guid]::NewGuid().ToString('N')).ps1"
         Set-Content -LiteralPath $canary -Encoding Ascii -Value "`$CLM = `$true`n$Body`n"
@@ -1212,6 +1227,192 @@ Describe "whole-script invariants" {
         }
         @($offenders) | Should -BeNullOrEmpty -Because (
             "sourcing the script and --dry-run must both be side-effect free; found: $($offenders -join ', ')")
+    }
+
+    # A run ended "You're ready to roll!" beneath a checklist whose every install
+    # line still read [would run]. The sign-off is now chosen by the count of
+    # [would run] lines that same checklist printed.
+    It "the sign-off only claims success when the checklist left nothing to do" {
+        $banner = @($ast.FindAll({ param($n)
+                    $n -is [System.Management.Automation.Language.CommandAst] -and
+                    $n.GetCommandName() -eq 'Write-Host' -and
+                    $n.Extent.Text -match 'ready to roll' }, $true))
+        $banner.Count | Should -Be 1
+
+        $gate = $banner[0].Parent
+        while ($gate -and $gate -isnot [System.Management.Automation.Language.IfStatementAst]) { $gate = $gate.Parent }
+        $gate | Should -Not -BeNullOrEmpty -Because (
+            'printed unconditionally, it contradicts a checklist that still lists work')
+        $gate.Clauses[0].Item1.Extent.Text | Should -Match '\$CHECKLIST_STATE\.WouldRun'
+    }
+
+    # Runs the real counter and the real WouldRun the way the README's primary
+    # entrypoint runs the whole script: as an in-memory scriptblock. That shape
+    # has no script scope of its own, so a counter kept in a $script: variable
+    # is never the one the top level reads - it has to be reached some other way.
+    It "counts each [would run] line, also when run as an in-memory scriptblock" {
+        $state = $ast.Find({ param($n)
+                $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $n.Left.Extent.Text -eq '$CHECKLIST_STATE' }, $true)
+        $wouldRun = $ast.Find({ param($n)
+                $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -eq 'WouldRun' }, $true)
+        $state | Should -Not -BeNullOrEmpty
+        $wouldRun | Should -Not -BeNullOrEmpty
+
+        $run = @(
+            'Set-StrictMode -Version Latest'
+            'function Write-Host { }'
+            $state.Extent.Text
+            $wouldRun.Extent.Text
+            "WouldRun 'a'; WouldRun 'b'"
+            '$CHECKLIST_STATE.WouldRun'
+        ) -join "`n"
+        & ([scriptblock]::Create($run)) | Should -Be 2
+    }
+
+    # The list of packages the elevated batch failed to apply is written inside
+    # Invoke-ElevatedInstall and read by the checklist. Written through a
+    # $script: variable it never arrived under the in-memory entrypoint: the
+    # write landed in the caller's session instead, and the checklist printed
+    # [done] for a package the run had just warned about. Runs the real pieces
+    # the way that entrypoint runs the whole script.
+    It "a package the batch failed to apply reads as not applied, also when run as an in-memory scriptblock" {
+        $applied = $ast.Find({ param($n)
+                $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -eq 'Test-PkgApplied' }, $true)
+        $elevated = $ast.Find({ param($n)
+                $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -eq 'Invoke-ElevatedInstall' }, $true)
+        $record = $elevated.Find({ param($n)
+                $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $n.Right.Extent.Text -eq '$missing' }, $true)
+        $record | Should -Not -BeNullOrEmpty -Because 'the batch has to hand what it measured to the checklist'
+        # The variable Test-PkgApplied reads, and its top-level initial value.
+        $applied.Extent.Text -match '\(\$([A-Za-z_]+)(?:\.[A-Za-z]+)? -notcontains \$id\)' | Should -BeTrue
+        $name = $Matches[1]
+        $init = $ast.EndBlock.Statements | Where-Object {
+            $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq "`$$name"
+        } | Select-Object -First 1
+        $init | Should -Not -BeNullOrEmpty
+
+        $run = @(
+            'Set-StrictMode -Version Latest'
+            'function Test-PkgReallyInstalled($id) { $true }'
+            $init.Extent.Text
+            $applied.Extent.Text
+            "function Invoke-Recorder { `$missing = @('Audacity.Audacity'); $($record.Extent.Text) }"
+            'Invoke-Recorder'
+            "(Test-PkgApplied 'Audacity.Audacity'), (Test-PkgApplied 'VideoLAN.VLC')"
+        ) -join "`n"
+        $result = @(& ([scriptblock]::Create($run)))
+
+        $result[0] | Should -BeFalse -Because 'the batch reported it as not applied'
+        $result[1] | Should -BeTrue -Because 'a package the batch did not report is unaffected'
+    }
+
+    # The rule behind the test above and the [would run] count: under the
+    # in-memory entrypoint the script has no script scope of its own, so a
+    # $script: or $global: variable is the caller's session, not the script's.
+    It "keeps no state in `$script: or `$global: variables" {
+        $scoped = @($ast.FindAll({ param($n)
+                    $n -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                    ($n.VariablePath.IsScript -or $n.VariablePath.IsGlobal) }, $true) |
+                ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Extent.Text)" })
+        $scoped | Should -BeNullOrEmpty -Because (
+            "these read or write the caller's session when the script runs in memory:`n$($scoped -join "`n")")
+    }
+
+    # The checklist is printed again at the end of a run, after the installs. A
+    # value read at preflight would still say "Audacity not installed" on the
+    # run that had just installed and configured it, so the checklist looks for
+    # Audacity itself - as it already does for the other state a run can change.
+    It "the checklist looks for Audacity itself instead of reading a preflight value" {
+        $checklist = $ast.Find({ param($n)
+                $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -eq 'Show-Checklist' }, $true)
+        $lookups = @($checklist.FindAll({ param($n)
+                    $n -is [System.Management.Automation.Language.CommandAst] -and
+                    $n.GetCommandName() -eq 'Test-AppInstalled' -and
+                    $n.Extent.Text -match "'Audacity'" }, $true))
+        $lookups.Count | Should -Be 1 -Because 'the summary has to see an Audacity this run installed'
+
+        $snapshots = @($ast.EndBlock.Statements | Where-Object {
+                $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $_.Extent.Text -match "Test-AppInstalled 'Audacity'" } |
+                ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Extent.Text)" })
+        $snapshots | Should -BeNullOrEmpty -Because (
+            "a value read before the installs goes stale by the summary:`n$($snapshots -join "`n")")
+    }
+
+    It "starts the count afresh for each checklist" {
+        $checklist = $ast.Find({ param($n)
+                $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -eq 'Show-Checklist' }, $true)
+        $checklist.Extent.Text | Should -Match '\$CHECKLIST_STATE\.WouldRun\s*=\s*0'
+    }
+
+    # The bare command used to stop between the quick config and the heavy
+    # installs and wait for a key. It is now simply the full pass, so nothing in
+    # the script may read from the console.
+    It "nothing waits on the console" {
+        $readers = @($ast.FindAll({ param($n)
+                    ($n -is [System.Management.Automation.Language.CommandAst] -and
+                    $n.GetCommandName() -in @('Read-Host', 'pause')) -or
+                    ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                    $n.Member.Extent.Text -in @('ReadKey', 'ReadLine')) }, $true) |
+                ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Extent.Text)" })
+        $readers | Should -BeNullOrEmpty -Because (
+            "a run must go from start to finish unattended; these wait for input:`n$($readers -join "`n")")
+    }
+
+    # There is no --full flag: the bare command is the full run, and --fast is
+    # the only way to ask for less.
+    It "has no --full flag: everything but --fast is the full run" {
+        Get-Content -LiteralPath $srcPath -Raw | Should -Not -Match '--full' -Because (
+            'a message or comment still naming the flag points the user at something that no longer exists')
+
+        $full = @($ast.FindAll({ param($n)
+                    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                    $n.Left.Extent.Text -eq '$FULL' }, $true))
+        $full.Count | Should -Be 1 -Because 'one place decides the mode'
+        $full[0].Right.Extent.Text | Should -Be '-not $FAST'
+    }
+
+    # On an account that could not open winget's package source, every per-user
+    # install failed the same way and printed the same error - eight copies of
+    # it. The slow pass now asks once, and nothing that installs as this user
+    # may run past a "no".
+    It "the slow pass asks about the winget source once and gates each per-user install on the answer" {
+        $slow = $ast.Find({ param($n)
+                $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -eq 'Invoke-SlowPass' }, $true)
+        $calls = @($slow.FindAll({ param($n)
+                    $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+
+        @($calls | Where-Object { $_.GetCommandName() -eq 'Get-WingetSourceExitCode' }).Count | Should -Be 1
+
+        $applies = @($calls | Where-Object { $_.GetCommandName() -eq 'Invoke-WingetApply' })
+        $applies | Should -Not -BeNullOrEmpty -Because 'the guard is meaningless with no per-user install to check'
+
+        $ungated = foreach ($c in $applies) {
+            $gated = $false
+            $p = $c.Parent
+            while ($p) {
+                if ($p -is [System.Management.Automation.Language.IfStatementAst]) {
+                    $cond = $p.Clauses[0].Item1.Extent.Text
+                    $body = $p.Clauses[0].Item2.Extent
+                    $inBody = $body.StartOffset -le $c.Extent.StartOffset -and $c.Extent.EndOffset -le $body.EndOffset
+                    if ($inBody -and $cond -match '\$wingetUsable' -and $cond -notmatch '-not\s+\$wingetUsable') {
+                        $gated = $true; break
+                    }
+                }
+                $p = $p.Parent
+            }
+            if (-not $gated) { "line $($c.Extent.StartLineNumber)" }
+        }
+        @($ungated) | Should -BeNullOrEmpty -Because (
+            "each of these would print the same source failure again: $($ungated -join ', ')")
     }
 }
 
@@ -1372,9 +1573,15 @@ Describe "Install-AhkScript activates the macros, not just downloads them" {
     AfterAll { Remove-Item $box -Recurse -Force -ErrorAction SilentlyContinue }
 
     BeforeEach {
-        $script:WorkDir = Join-Path $box 'load-win'
-        $script:AhkScript = Join-Path $WorkDir 'MacKeyboard_LGG.ahk'
-        $script:MSE = $false
+        # Plain assignments, not $script: ones. Install-AhkScript reads these
+        # through the scope it is called from, and the $WorkDir and $AhkScript
+        # the root BeforeAll sourced from the script sit nearer than the script
+        # scope. A $script: override is therefore never the one it sees: with
+        # one, these tests worked in, and recursively removed, the real
+        # Downloads\load-win. Set here, each value is local to its test.
+        $WorkDir = Join-Path $box 'load-win'
+        $AhkScript = Join-Path $WorkDir 'MacKeyboard_LGG.ahk'
+        $MSE = $false
         Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
         Mock Find-AhkExe { 'C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe' }
         Mock Start-Process { }
@@ -1391,6 +1598,22 @@ Describe "Install-AhkScript activates the macros, not just downloads them" {
             "a downloaded script nothing is running is exactly the state every reboot leaves behind")
     }
 
+    # The guard for the BeforeEach above. The path handed to the interpreter is
+    # the one Install-AhkScript resolved for itself, so it shows which work dir
+    # the function is really acting on - and so which folder the cleanup in
+    # BeforeEach is really removing.
+    It "acts on the sandboxed work dir, not the real one" {
+        New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+        Set-Content -LiteralPath $AhkScript -Value '; macros' -Encoding Ascii
+        Mock Test-AhkRunning { $false }
+
+        Install-AhkScript
+
+        Should -Invoke Start-Process -Times 1 -Exactly -ParameterFilter {
+            ([string]$ArgumentList).Contains($box)
+        } -Because "anything else means the override never reached the function"
+    }
+
     It "leaves a running interpreter alone" {
         New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
         Set-Content -LiteralPath $AhkScript -Value '; macros' -Encoding Ascii
@@ -1403,7 +1626,7 @@ Describe "Install-AhkScript activates the macros, not just downloads them" {
 
     It "does nothing under --mse" {
         Mock Test-AhkRunning { $false }
-        $script:MSE = $true
+        $MSE = $true
 
         Install-AhkScript
 
@@ -1415,13 +1638,136 @@ Describe "Install-AhkScript activates the macros, not just downloads them" {
         Mock Test-AhkRunning { $false }
         Mock Find-AhkExe { 'C:\Windows\System32\cmd.exe' }
         # A host that resolves to nothing: curl exits non-zero and writes no file.
-        $script:AhkScript = Join-Path $WorkDir 'MacKeyboard_LGG.ahk'
         Mock curl.exe { $global:LASTEXITCODE = 6 }
 
         Install-AhkScript
 
         Should -Invoke Start-Process -Times 0 -Exactly
         Test-Path $AhkScript | Should -BeFalse
+    }
+}
+
+# winget keeps drawing its spinner and progress bar when its output is captured,
+# and Windows PowerShell 5.1 decodes the bar's UTF-8 block characters through
+# the OEM code page. Printed back after a failed install, each bar came out as a
+# line of three-character garbage ahead of the message that mattered.
+Describe "Format-WingetOutput" {
+    BeforeDiscovery {
+        # One bar, the ways it can arrive: as winget draws it (U+2588 filled,
+        # U+2592 empty), as code page 437 garbles it (each block character's
+        # three UTF-8 bytes read as 0393 00FB 00EA / 0393 00FB 00C6), with a
+        # percentage in place of a byte count, and in plain ASCII. Built from
+        # code points so this file stays ASCII.
+        $full = [string][char]0x2588
+        $empty = [string][char]0x2592
+        $fullOem = -join [char[]](0x0393, 0x00FB, 0x00EA)
+        $emptyOem = -join [char[]](0x0393, 0x00FB, 0x00C6)
+        $script:bars = @(
+            @{ Name = 'as winget draws it'; Bar = "  $($full * 7)$($empty * 23)  1024 KB / 3.90 MB" }
+            @{ Name = 'garbled through code page 437'; Bar = "  $($fullOem * 7)$($emptyOem * 23)  1024 KB / 3.90 MB" }
+            @{ Name = 'garbled, with a percentage'; Bar = "  $($fullOem * 15)$($emptyOem * 15)  50%" }
+            @{ Name = 'as winget draws it, complete, nothing after it'; Bar = "  $($full * 30)" }
+            @{ Name = 'an ASCII bar with a byte count'; Bar = '  [#######                       ]  1024 KB / 3.90 MB' }
+        )
+    }
+
+    BeforeAll {
+        $script:message = @(
+            'Failed when searching source: winget'
+            'An unexpected error occurred while executing the command:'
+            '0x8a15000f : Data required by the source is missing'
+            'No packages were found among the working sources.'
+        )
+    }
+
+    It "keeps the message and drops the spinner and the progress bar (<Name>)" -ForEach $bars {
+        $captured = (@('', '   -', '   \', '', $Bar, $Bar, '', '   |', '   /') + $message + @('')) -join "`r`n"
+
+        $lines = @((Format-WingetOutput $captured) -split "`n")
+
+        ($lines | ForEach-Object { $_.Trim() }) | Should -Be $message -Because (
+            "only the message should survive, got:`n$($lines -join "`n")")
+    }
+
+    It "also splits on the bare carriage returns a redrawn line is made of" -ForEach $bars[1] {
+        $captured = "   -`r   \`r$Bar`r$($message[0])`r`n"
+
+        (Format-WingetOutput $captured).Trim() | Should -Be $message[0]
+    }
+
+    It "lines up what it keeps under the [warn] line above it" {
+        $lines = @((Format-WingetOutput ($message -join "`r`n")) -split "`n")
+
+        $lines.Count | Should -Be $message.Count
+        foreach ($line in $lines) { $line | Should -Match '^ {9}\S' }
+    }
+
+    # The bar rule keys on one short unit repeated many times - not on "this
+    # line is not ASCII" - so a message winget has localised still gets through.
+    It "keeps a message written in <Name>" -ForEach @(
+        @{ Name = 'Spanish'; Points = @(0x4E, 0x6F, 0x20, 0x73, 0x65, 0x20, 0x65, 0x6E, 0x63, 0x6F, 0x6E, 0x74, 0x72, 0xF3, 0x20, 0x6E, 0x69, 0x6E, 0x67, 0xFA, 0x6E, 0x20, 0x70, 0x61, 0x71, 0x75, 0x65, 0x74, 0x65, 0x2E) }
+        @{ Name = 'Japanese'; Points = @(0x30D1, 0x30C3, 0x30B1, 0x30FC, 0x30B8, 0x304C, 0x898B, 0x3064, 0x304B, 0x308A, 0x307E, 0x305B, 0x3093, 0x3067, 0x3057, 0x305F, 0x3002) }
+    ) {
+        $text = -join [char[]]$Points
+
+        (Format-WingetOutput "   -`r`n$text`r`n").Trim() | Should -Be $text
+    }
+
+    It "returns nothing when the output was only progress noise" -ForEach @{ Drawn = $bars[0].Bar; Garbled = $bars[1].Bar } {
+        $captured = @('', '   -', '   \', $Drawn, $Garbled, '   |', '') -join "`r`n"
+
+        Format-WingetOutput $captured | Should -BeNullOrEmpty
+    }
+
+    It "is what Invoke-WingetApply prints a failure through" {
+        $src = Get-Content "$PSScriptRoot/../src/load-win.ps1" -Raw
+        $fn = [regex]::Match($src, '(?s)function Invoke-WingetApply\(\$id, \$scope\) \{.*?\n\}').Value
+        $fn | Should -Not -BeNullOrEmpty
+        $fn | Should -Match 'Format-WingetOutput \$out'
+        $fn | Should -Not -Match 'Write-Host \$out' -Because 'the raw captured output is where the garbled bars came from'
+    }
+}
+
+# On an account that cannot open winget's community source, each install used to
+# find that out for itself. The probe asks once, with the same query the Live
+# "winget package ids resolve" test above holds every pinned id to.
+Describe "Get-WingetSourceExitCode" {
+    BeforeAll {
+        # Mock needs an existing command to replace, and winget only exists on
+        # Windows. On Windows this also keeps the real one from being called.
+        # Created through the Function: drive, not with a function statement:
+        # PSScriptAnalyzer reads a "function winget" in this file as a cmdlet
+        # definition and then flags the Live test's real winget call, further
+        # up, for its positional arguments.
+        Set-Item -Path Function:\winget -Value { }
+    }
+
+    It "returns 0 when the source answers" {
+        Mock winget { $global:LASTEXITCODE = 0; 'Found uv [astral-sh.uv]' }
+
+        Get-WingetSourceExitCode | Should -Be 0
+    }
+
+    It "returns winget's own exit code, and none of its output, when the source cannot be opened" {
+        # 0x8A15000F, "Data required by the source is missing"
+        Mock winget { $global:LASTEXITCODE = -1978335217; 'Failed when searching source: winget' }
+
+        $result = @(Get-WingetSourceExitCode)
+
+        $result.Count | Should -Be 1 -Because 'winget output leaking into the return value would make it an array'
+        $result[0] | Should -Be -1978335217
+    }
+
+    It "asks the community source only, about a package the script installs, without prompting" {
+        Mock winget { $global:LASTEXITCODE = 0 }
+
+        Get-WingetSourceExitCode | Out-Null
+
+        Should -Invoke winget -Times 1 -Exactly -ParameterFilter {
+            ($args -join ' ') -match ('^show --id ' + [regex]::Escape($UV_PKG) + ' --exact --source winget\b') -and
+            $args -contains '--accept-source-agreements' -and
+            $args -contains '--disable-interactivity'
+        }
     }
 }
 

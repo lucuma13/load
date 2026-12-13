@@ -6,11 +6,11 @@ Windows workstation setup script
 Copyright (c) 2026 Luis Gomez Gutierrez
 
 .EXAMPLE
-# Stream and run in memory (avoids MOTW / blocking GPO). Flags: --fast/--full/--dry-run/--mse.
+# Stream and run in memory (avoids MOTW / blocking GPO). Flags: --fast/--dry-run/--mse.
 & ([scriptblock]::Create((Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/lucuma13/load/main/src/load-win.ps1").Content))
 
 .EXAMPLE
-# Alternative for Constrained Language Mode (download and run, gracefully downgrade under $CLM). Flags: --fast/--full/--dry-run/--mse.
+# Alternative for Constrained Language Mode (download and run, gracefully downgrade under $CLM). Flags: --fast/--dry-run/--mse.
 $f="$env:TEMP\load-win.ps1"; Invoke-WebRequest -Uri "https://raw.githubusercontent.com/lucuma13/load/main/src/load-win.ps1" -UseBasicParsing -OutFile $f -ErrorAction Stop; if(-not ((Get-Content $f -Raw).TrimEnd().EndsWith('# === END load-win.ps1 ==='))){throw "download incomplete - try again"}; powershell -ExecutionPolicy Bypass -File $f
 #>
 
@@ -939,6 +939,57 @@ function Test-AppInstalled($pattern) {
 function Test-FlickerFreeInstalled { Test-AppInstalled 'Flicker Free' }
 function Test-MisterHorseInstalled { Test-AppInstalled 'Mister Horse' }
 
+# Format-WingetOutput <text> - winget's captured output with its progress noise
+# taken out, ready to print under a [warn] line. Returns "" when nothing but
+# noise was captured.
+#
+# winget keeps drawing its spinner and progress bar when its output is captured
+# instead of shown, so a failed install's text arrives as a few lines of message
+# among dozens of redraws. Worse, the bar is drawn in UTF-8 block characters and
+# Windows PowerShell 5.1 decodes a native command's output through the OEM code
+# page, so each cell of the bar comes back as three unrelated characters - a
+# screenful of garbage ahead of the one line that says what went wrong.
+# Decoding it properly is not an option here: that takes
+# [Console]::OutputEncoding, which CLM refuses.
+#
+# Three kinds of line are dropped:
+#   - a blank line or a spinner frame (nothing but one of - \ | /)
+#   - a byte-count progress line ("1024 KB / 3.90 MB"), whatever drew its bar
+#   - a bar: one short non-ASCII unit repeated five or more times running.
+#     Keyed on the repetition and not on the characters, so it catches the bar
+#     as drawn and as any code page garbles it, while a message winget has
+#     localised - accents, Cyrillic, CJK - is kept, because prose does not
+#     repeat one unit five times in a row.
+function Format-WingetOutput {
+    param([string]$text)
+    $kept = foreach ($line in ($text -split '[\r\n]+')) {
+        if ($line -match '^\s*[-\\|/]?\s*$') { continue }
+        if ($line -match '\d\s*[KMG]?B\s*/\s*\d') { continue }
+        if ($line -match '([^\x00-\x7F]{1,3})\1{4,}') { continue }
+        "         " + $line.Trim()
+    }
+    return ($kept -join "`n")
+}
+
+# Get-WingetSourceExitCode - 0 when THIS account can resolve a package on
+# winget's community source, otherwise winget's own exit code.
+#
+# The source can be unusable for one account while winget itself is installed
+# and working: its index ships as an MSIX package that has to register per user,
+# and where that does not happen every lookup ends 0x8A15000F ("Data required by
+# the source is missing"). Each install then fails the same way and prints the
+# same error. Asked once, the answer lets Invoke-SlowPass say so once and skip
+# the installs that would run as this user.
+#
+# The query is the one the test suite's Live "winget package ids resolve" check
+# expects to exit 0 for every pinned id. It asks about uv because that is the
+# first package the per-user installs want, and --source winget keeps it to the
+# community source, the only one these ids live on.
+function Get-WingetSourceExitCode {
+    $null = winget show --id $UV_PKG --exact --source winget --accept-source-agreements --disable-interactivity 2>$null
+    return $LASTEXITCODE
+}
+
 # Sourced as a library (tests set $env:LOAD_LIB): stop here, run nothing below.
 if ($env:LOAD_LIB) { return }
 
@@ -946,9 +997,12 @@ if ($env:LOAD_LIB) { return }
 # Flags
 # -----------------------------------------------------------------------------
 
-$FULL = $args -contains "--full"
 $FAST = $args -contains "--fast"
 $DRY_RUN = $args -contains "--dry-run"
+# Two modes: --fast (the quick config only) and everything, which is what the
+# bare command runs. $FULL is simply "not --fast"; it keeps a name of its own
+# because the package lists and the checklist ask for it.
+$FULL = -not $FAST
 
 # --mse - leave AutoHotkey and its macros out of the run entirely, and skip the
 # two Premiere plugins (Mister Horse, Flicker Free). Everything else Premiere
@@ -958,19 +1012,6 @@ $MSE = $args -contains "--mse"
 if ($MSE) {
     $FULL_PKGS = @($FULL_PKGS | Where-Object { $_ -ne $AHK_PKG })
     $USER_SCOPE_PKGS = @($USER_SCOPE_PKGS | Where-Object { $_ -ne $AHK_PKG })
-}
-
-# No flag given - run the Fast pass inline now (quick config), then pause and
-# run the Full pass in this same process. Bail if there's no interactive console
-# (e.g. CI) so we don't run a heavy install on an unattended box.
-$AUTO = $false
-if (-not ($FULL -or $FAST -or $DRY_RUN)) {
-    if ([System.Console]::IsInputRedirected) {
-        Write-Error "No setup flag given and no interactive console. Pass --fast or --full."
-        Remove-SelfTemp
-        exit 1
-    }
-    $AUTO = $true
 }
 
 # -----------------------------------------------------------------------------
@@ -1002,14 +1043,6 @@ function Get-DiskIdleKey {
 # needs elevation.
 $DISK_IDLE_KEY = Get-DiskIdleKey
 $DISK_SLEEP_OFF_OK = [bool]$DISK_IDLE_KEY -and ((Get-RegValue $DISK_IDLE_KEY "ACSettingIndex") -eq 0) -and ((Get-RegValue $DISK_IDLE_KEY "DCSettingIndex") -eq 0)
-
-# Audacity, by its Windows uninstall entry rather than an install path, so it is
-# found however it got onto the machine - our own winget Audacity.Audacity, a
-# manual download, or the Muse Hub build.
-$AUDACITY_OK = Test-AppInstalled 'Audacity'
-# Audacity holds its settings in memory and syncs them out as it quits, so a
-# write it never read back can be undone on exit. Same reasoning as $PREMIERE_RUNNING.
-$AUDACITY_RUNNING = $AUDACITY_OK -and ($null -ne (Get-Process -Name "Audacity*" -ErrorAction SilentlyContinue))
 
 # Audacity 4's settings file.
 $AUDACITY_CFG = Join-Path $env:APPDATA "Audacity\Audacity4.ini"
@@ -1065,11 +1098,17 @@ function Test-PkgReallyInstalled($id) {
 
 # Packages the elevated batch was given and that were still not current when it
 # came back.
-$PKG_NOT_APPLIED = @()
+#
+# A hashtable changed in place, not a variable assigned through $script:, for
+# the reason given at $CHECKLIST_STATE: under the in-memory entrypoint a
+# "$script:" assignment made inside Invoke-ElevatedInstall lands in the caller's
+# session, not here - the checklist never saw the list and printed [done] over
+# the warning the run had just given.
+$PKG_STATE = @{ NotApplied = @() }
 
 # Test-PkgApplied <id> - installed, and not one the batch just failed to update.
 function Test-PkgApplied($id) {
-    return (Test-PkgReallyInstalled $id) -and ($PKG_NOT_APPLIED -notcontains $id)
+    return (Test-PkgReallyInstalled $id) -and ($PKG_STATE.NotApplied -notcontains $id)
 }
 
 # Invoke-WingetApply <id> [scope] - install the package, or upgrade it in place
@@ -1095,8 +1134,12 @@ function Invoke-WingetApply($id, $scope) {
     }
     $ErrorActionPreference = $eap
     if (-not $ok) {
-        Write-Host "  [warn] winget could not apply $(Get-PkgAlias $id):"
-        Write-Host $out.TrimEnd()
+        # $LASTEXITCODE is still the install/upgrade's own - nothing native has
+        # run since. It is printed because it reads the same in every language
+        # and survives even when Format-WingetOutput finds only noise to drop.
+        Write-Host ("  [warn] winget could not apply {0} (exit 0x{1:X8}):" -f (Get-PkgAlias $id), $LASTEXITCODE)
+        $detail = Format-WingetOutput $out
+        if ($detail) { Write-Host $detail }
     }
 }
 
@@ -1141,16 +1184,15 @@ function Test-AudacityApplied {
 
 # Set-AudacityConfig - write every $AUDACITY_PREFS entry into Audacity's INI.
 #
-# Deliberately re-checks for Audacity rather than reading the cached
-# $AUDACITY_OK: it is called twice, and the second call happens after the
-# elevated winget install.
+# Looks for Audacity itself on every call: it is called twice, and the second
+# call happens after the elevated winget install.
 #
 # Runs in the NON-elevated process both times: the INI lives under the invoking
 # user's %APPDATA%, so doing this inside the elevated batch would write it into
 # the admin's profile instead.
 function Set-AudacityConfig {
     if ($CLM) { return }   # Set-AudacityPref needs .NET byte IO; see its header
-    # Re-checked rather than reading $AUDACITY_OK - see the header.
+    # Looked up on every call - see the header.
     if (-not (Test-AppInstalled 'Audacity')) { return }
     if ($null -ne (Get-Process -Name "Audacity*" -ErrorAction SilentlyContinue)) {
         Write-Host "  [warn] Audacity is running - spectrogram settings not changed"
@@ -1170,7 +1212,18 @@ function Set-AudacityConfig {
 
 function Done { param($msg); Write-Host ("  " + "[done]".PadRight(12) + $msg) }
 function Skipped { param($msg); Write-Host ("  " + "[skipped]".PadRight(12) + $msg) }
-function WouldRun { param($msg); Write-Host ("  " + "[would run]".PadRight(12) + $msg) }
+
+# How many [would run] lines the checklist has printed. At the END of a run each
+# one is a step the run set out to apply and did not, so the dispatch block
+# reads the count to decide whether the sign-off may claim success.
+#
+# A hashtable reached by name, not a $script: counter. The documented entrypoint
+# runs this whole file as an in-memory scriptblock, which has no script scope of
+# its own: "$script:N++" inside a function would then address a different
+# variable from the one the top level reads, and throws under StrictMode. A
+# hashtable is found through the caller's scope and changed in place.
+$CHECKLIST_STATE = @{ WouldRun = 0 }
+function WouldRun { param($msg); $CHECKLIST_STATE.WouldRun++; Write-Host ("  " + "[would run]".PadRight(12) + $msg) }
 
 # Show-Checklist - print the live state of every action: [done], [skipped] or
 # [would run]. The same call works at the start of a run (a preview - nothing
@@ -1178,6 +1231,9 @@ function WouldRun { param($msg); Write-Host ("  " + "[would run]".PadRight(12) +
 # line is derived from the real current state plus the run mode. No flags, no
 # "post" switch.
 function Show-Checklist {
+    # Each checklist is its own count - see $CHECKLIST_STATE.
+    $CHECKLIST_STATE.WouldRun = 0
+
     $kbSpeed = Get-RegValue "HKCU:\Control Panel\Keyboard" "KeyboardSpeed"
     $kbDelay = Get-RegValue "HKCU:\Control Panel\Keyboard" "KeyboardDelay"
     $kbOk = ($kbSpeed -eq "31") -and ($kbDelay -eq "0")
@@ -1190,6 +1246,16 @@ function Show-Checklist {
     $diskKey = Get-DiskIdleKey
     $diskSleepOff = [bool]$diskKey -and ((Get-RegValue $diskKey "ACSettingIndex") -eq 0) -and ((Get-RegValue $diskKey "DCSettingIndex") -eq 0)
     $premiereRunning = $PREMIERE_OK -and ($null -ne (Get-Process -Name "Adobe Premiere Pro*" -ErrorAction SilentlyContinue))
+    # Audacity is looked for here, not at preflight, for the same reason: on the
+    # run that installs it, a preflight value would still read "not installed"
+    # in the summary printed after Set-AudacityConfig had configured it. Found
+    # by its Windows uninstall entry rather than an install path, so it is found
+    # however it got onto the machine - our own winget Audacity.Audacity, a
+    # manual download, or the Muse Hub build.
+    $audacityOk = Test-AppInstalled 'Audacity'
+    # Audacity holds its settings in memory and syncs them out as it quits, so a
+    # write it never read back can be undone on exit - hence the "is open" skip.
+    $audacityRunning = $audacityOk -and ($null -ne (Get-Process -Name "Audacity*" -ErrorAction SilentlyContinue))
     $ahkActive = Test-AhkRunning
     $ahkInstalled = [bool](Find-AhkExe)
 
@@ -1209,8 +1275,8 @@ function Show-Checklist {
     else { WouldRun "Premiere Pro (shortcuts, workspace, preferences, LUTs)" }
 
     # Audacity - the spectrogram's frequency range.
-    if (-not $AUDACITY_OK) { Skipped  "Audacity (frequency range) - Audacity not installed" }
-    elseif ($AUDACITY_RUNNING) { Skipped  "Audacity (frequency range) - Audacity is open" }
+    if (-not $audacityOk) { Skipped  "Audacity (frequency range) - Audacity not installed" }
+    elseif ($audacityRunning) { Skipped  "Audacity (frequency range) - Audacity is open" }
     elseif ($CLM) { Skipped  "Audacity (frequency range) - Not allowed under Constrained Language Mode" }
     elseif (Test-AudacityApplied) { Done "Audacity (frequency range)" }
     else { WouldRun "Audacity (frequency range)" }
@@ -1231,12 +1297,12 @@ function Show-Checklist {
 
     # Long path support - HKLM, needs elevation.
     if ($longPathsOk) { Done "Enable Windows long path support" }
-    elseif ($FAST) { Skipped "Enable Windows long path support - requires --full (needs admin elevation)" }
+    elseif ($FAST) { Skipped "Enable Windows long path support - not part of --fast (needs admin elevation)" }
     else { WouldRun "Enable Windows long path support" }
 
     # "Turn off hard disk after" -> Never - active power scheme, needs elevation.
     if ($diskSleepOff) { Done "Keep drives spun up (never sleep)" }
-    elseif ($FAST) { Skipped "Keep drives spun up (never sleep) - requires --full (needs admin elevation)" }
+    elseif ($FAST) { Skipped "Keep drives spun up (never sleep) - not part of --fast (needs admin elevation)" }
     else { WouldRun "Keep drives spun up (never sleep)" }
 
     # Install or update apps - winget packages, non-winget programs (Premiere Pro plugins) and uv tools
@@ -1273,13 +1339,12 @@ function Show-Checklist {
 # -----------------------------------------------------------------------------
 # Invoke-FastPass - lightweight preference changes only (no downloads/installs).
 # Invoke-SlowPass - everything that downloads or installs. The bare command runs
-# Invoke-FastPass inline then hands off to a Full pass that runs Invoke-SlowPass;
-# --fast runs Invoke-FastPass only and --full runs both.
+# Invoke-FastPass then Invoke-SlowPass; --fast runs Invoke-FastPass only.
 
 function Invoke-FastPass {
     # Audacity - the spectrogram's frequency range. Catches an Audacity already
     # on the machine (however it was installed), so it applies in every mode,
-    # --fast included. A fresh machine where our own --full run is what installs
+    # --fast included. A fresh machine where our own full run is what installs
     # Audacity is handled by the second call in Invoke-SlowPass.
     #
     # Safe on a never-launched Audacity with no INI yet: it writes one, and
@@ -1610,14 +1675,14 @@ function Invoke-ElevatedInstall {
     # $WorkDir to be run by hand or retried without fetching it again.
     if ($wantMisterHorse) {
         if (Test-MisterHorseInstalled) { Remove-Item -LiteralPath $pmPath -Force -ErrorAction SilentlyContinue }
-        else { Write-Host "  [warn] Mister Horse Product Manager did not install (another Windows Installer transaction may have been open) - re-run with --full, or run $pmPath yourself" }
+        else { Write-Host "  [warn] Mister Horse Product Manager did not install (another Windows Installer transaction may have been open) - re-run, or run $pmPath yourself" }
     }
     if ($wantFlickerFree) {
         if (Test-FlickerFreeInstalled) {
             Remove-Item -LiteralPath $ffZip -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $ffDir -Recurse -Force -ErrorAction SilentlyContinue
         }
-        else { Write-Host "  [warn] Flicker Free did not install - re-run with --full, or run the installer in $ffDir yourself" }
+        else { Write-Host "  [warn] Flicker Free did not install - re-run, or run the installer in $ffDir yourself" }
     }
 
     # Same idea for the winget packages: "&" runs every command regardless of
@@ -1637,11 +1702,11 @@ function Invoke-ElevatedInstall {
     if ($elevated -and $wantApply.Count) {
         $missing = @($wantApply | Where-Object { -not (Test-PkgReallyInstalled $_) -or (Test-WingetUpgradePending $_) })
         # Handed to Show-Checklist so the summary agrees with the warning below.
-        $script:PKG_NOT_APPLIED = $missing
+        $PKG_STATE.NotApplied = $missing
         if ($missing.Count) {
-            Write-Host "  [warn] These did not install or update: $(($missing | ForEach-Object { Get-PkgAlias $_ }) -join ', '). The rest of the batch still ran - re-run with --full to retry them."
+            Write-Host "  [warn] These did not install or update: $(($missing | ForEach-Object { Get-PkgAlias $_ }) -join ', '). The rest of the batch still ran - re-run to retry them."
             if ($missing.Count -eq $wantApply.Count) {
-                Write-Host "  [warn] Nothing in the batch applied. If elevation used a different (admin) account, winget's package source may not be registered for it - sign in to that account once and re-run with --full."
+                Write-Host "  [warn] Nothing in the batch applied. If elevation used a different (admin) account, winget's package source may not be registered for it - sign in to that account once and re-run."
             }
         }
     }
@@ -1660,12 +1725,31 @@ function Invoke-SlowPass {
     # this non-elevated process so it lands in the real user's profile.
     $elevated = Invoke-ElevatedInstall
 
+    # Everything below installs as THIS user, through this account's own view
+    # of winget's package source - which can be unusable while winget itself is
+    # fine (see Get-WingetSourceExitCode). Asked once here, so a "no" is
+    # reported once, with what it costs, instead of once per package. The
+    # elevated batch above is deliberately not gated on the answer: it runs as
+    # whichever account answered the UAC prompt, and that account has its own
+    # source.
+    $wingetUsable = $false
+    if ($WINGET_OK) {
+        $sourceCode = Get-WingetSourceExitCode
+        $wingetUsable = $sourceCode -eq 0
+        if (-not $wingetUsable) {
+            $skipped = @($UV_PKG) + $USER_SCOPE_PKGS
+            if (-not $elevated) { $skipped += @($PORTABLE_FALLBACK_PKGS | Where-Object { -not (Test-PkgReallyInstalled $_) }) }
+            Write-Host ("  [warn] winget cannot query its package source for this account (exit 0x{0:X8}) - skipping the installs that run as this user: {1}" -f
+                $sourceCode, (($skipped | ForEach-Object { Get-PkgAlias $_ }) -join ', '))
+        }
+    }
+
     # uv and $USER_SCOPE_PKGS - installed per-user (no elevation, --scope
     # user) so they land in THIS user's home, not the admin's. Invoked by full
     # path where the script needs to run the result directly (see
     # Find-UvExe/Find-AhkExe) so it's found even when the session PATH didn't
     # pick up winget's change (common under CLM).
-    if ($WINGET_OK) {
+    if ($wingetUsable) {
         Invoke-WingetApply $UV_PKG "user"
         foreach ($id in $USER_SCOPE_PKGS) { Invoke-WingetApply $id "user" }
     }
@@ -1676,7 +1760,7 @@ function Invoke-SlowPass {
     # and VLC's default-app step below needs it) and stays queued in
     # Invoke-ElevatedInstall on every future run via Test-PkgReallyInstalled,
     # so this fallback only fires while no admin is available.
-    if (-not $elevated -and $WINGET_OK) {
+    if (-not $elevated -and $wingetUsable) {
         foreach ($id in $PORTABLE_FALLBACK_PKGS) {
             if (-not (Test-PkgReallyInstalled $id)) {
                 Write-Host "  [warn] Installing $(Get-PkgAlias $id) as a portable, per-user fallback. Re-run with admin available to get the full install."
@@ -1697,8 +1781,13 @@ function Invoke-SlowPass {
         & $uv tool update-shell --quiet
         Update-SessionPath
     }
+    elseif ($wingetUsable) {
+        Write-Host "  [warn] uv not found after install - reopen the terminal and re-run to finish the uv tools ($($CORE_UV -join ', '))"
+    }
     else {
-        Write-Host "  [warn] uv not found after install - reopen the terminal and re-run with --full to finish the uv tools ($($CORE_UV -join ', '))"
+        # No install of uv was attempted on this run, so "reopen the terminal"
+        # would be the wrong advice.
+        Write-Host "  [warn] uv is not installed - skipping the uv tools ($($CORE_UV -join ', '))"
     }
 
     # Tell already-running apps to re-read the environment so the new PATH is
@@ -1724,7 +1813,7 @@ public class Win32Env {
 
     # Audacity preferences, second pass. Invoke-FastPass already covered an
     # Audacity that was on the machine before this run; this catches the one the
-    # --full winget batch just installed, which didn't exist when preflight (or
+    # full run's winget batch just installed, which didn't exist when preflight (or
     # the fast pass) looked. Runs here in the non-elevated process so the cfg
     # lands in the real user's %APPDATA%, not the admin's. Idempotent.
     Set-AudacityConfig
@@ -1747,31 +1836,24 @@ try {
     # Nothing above this point writes to disk, so the preview stays a pure read.
     if ($DRY_RUN) { Show-Checklist; exit 0 }
 
-    # Fast pass runs for every mode (--fast, --full, and the bare command). It
+    # Fast pass runs in every mode (--fast and the bare command). It
     # creates $WorkDir only on the paths that write into it (the LUTs, the AHK
     # macros) - see Invoke-SlowPass for why there is no unconditional create
     # ahead of this call.
     Invoke-FastPass
 
-    # The bare command pauses between the quick config and the heavy installs.
-    # A single keypress: y/Y continues without Enter, and Enter alone continues
-    # too. Any other key is ignored and the loop keeps waiting - there is no
-    # way to decline into fast-only from here..
-    if ($AUTO) {
-        Write-Host ""
-        Write-Host "  Fast loading is complete. Press (y) or Enter to continue on FULL mode " -NoNewline
-        while ($true) {
-            $key = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-            if ($key.VirtualKeyCode -eq 13 -or $key.Character -eq 'y' -or $key.Character -eq 'Y') { break }
-        }
-        Write-Host ""
-        $FULL = $true
-    }
+    # Unless --fast, go straight on to the heavy installs.
     if ($FULL) { Invoke-SlowPass }
 
-    # End state summary.
+    # End state summary. A [would run] line left at the end of a run is a step
+    # the run set out to apply and did not - an install that failed, an
+    # elevation that was declined - so the sign-off claims success only when
+    # the checklist printed none.
     Show-Checklist
-    Write-Host "  You're ready to roll!"
+    if ($CHECKLIST_STATE.WouldRun -gt 0) {
+        Write-Host "  Not everything applied - the [would run] lines above are still to do."
+    }
+    else { Write-Host "  You're ready to roll!" }
     Write-Host ""
 }
 finally {

@@ -5,7 +5,7 @@
 # https://raw.githubusercontent.com/lucuma13/load/main/src/load-mac.sh)
 #
 # Process substitution is the recommended form — flags pass straight through,
-# e.g. `bash <(curl -fsSL …) --full`. The script's work is wrapped in main() and
+# e.g. `bash <(curl -fsSL …) --fast`. The script's work is wrapped in main() and
 # invoked on the last line, so bash reads and parses the whole script before
 # running anything: a truncated download can't half-execute, and a piped (`curl
 # | bash`) download can't have its tail drained by a child process (e.g. brew's
@@ -41,6 +41,14 @@ brew_admin_owner() {
   echo "$owner"
 }
 
+# tty_usable — true when there is a terminal that can actually be opened.
+#
+# Testing that /dev/tty exists is not enough: the device node is there even when
+# the process has no controlling terminal (CI, cron, a one-shot `ssh host cmd`),
+# and opening it then fails. A redirect to it is a raw shell error ("Device not
+# configured") printed ahead of whatever the caller meant to say.
+tty_usable() { { : <>/dev/tty; } 2>/dev/null; }
+
 # run_machine_via_admin — from a standard (non-admin) account that can't sudo,
 # hand the machine-wide install phase to an admin. Prompts on the tty for an
 # admin user, then re-invokes this script AS that user with --machine-only. Both
@@ -53,7 +61,7 @@ brew_admin_owner() {
 # 0 = success.
 run_machine_via_admin() {
   local admin ans hint declined=false
-  [ -e /dev/tty ] || return 2
+  tty_usable || return 2
   admin="$(brew_admin_owner)"
   # Enter accepts the detected admin. With no default, blank does skip.
   if [ -n "$admin" ]; then
@@ -77,10 +85,18 @@ run_machine_via_admin() {
   [ -n "$ans" ] && admin="$ans"
   [ -n "$admin" ] || return 2
   echo "  🔑  Switching to '$admin' for the machine-wide install — both password prompts are for THIS admin account:"
-  su -l "$admin" -c "curl -fsSL '$SELF_URL' | bash -s -- --machine-only$($FULL && printf ' --full')" <>/dev/tty
+  su -l "$admin" -c "curl -fsSL '$SELF_URL' | bash -s -- --machine-only" <>/dev/tty
 }
 
-would_run() { echo "  🚀  $1"; }
+# How many 🚀 lines the checklist has printed. At the END of a run each one is a
+# step the run set out to apply and did not, so main() reads the count to decide
+# whether the sign-off may claim success. would_run is also a progress line
+# during the run, which is why checklist() starts the count afresh.
+CHECKLIST_TODO=0
+would_run() {
+  CHECKLIST_TODO=$((CHECKLIST_TODO + 1))
+  echo "  🚀  $1"
+}
 would_skip() { echo "  ⏩  $1"; }
 checking() { echo "  Checking $1..."; }
 
@@ -143,25 +159,56 @@ install_casks() {
 
 formula_installed() { $BREW_OK && brew list --formula "$1" &>/dev/null 2>&1; }
 cask_installed() { $BREW_OK && brew list --cask "$1" &>/dev/null 2>&1; }
-uv_installed() { command -v uv &>/dev/null && uv tool list 2>/dev/null | grep -q "^$1"; }
+# Checks like this read a command's output through `< <(…)` or `<<<`, never a
+# pipe. Under `set -o pipefail`, `cmd | grep -q` fails when grep finds its match
+# and exits while cmd is still writing: cmd dies of SIGPIPE, its 141 becomes the
+# pipeline's status, and a match reads as a miss (shellcheck SC2337).
+uv_installed() { command -v uv &>/dev/null && grep -q "^$1" < <(uv tool list 2>/dev/null); }
+
+# uv_update_shell <uv> — put uv's tool directory (~/.local/bin) on PATH for
+# future shells, through `uv tool update-shell`. Always returns 0.
+#
+# On a repeat run started from a shell that has not loaded its rc files yet, uv
+# finds the directory missing from PATH and the rc files already carrying the
+# line, and reports that as an error (exit 2): "… is not in PATH, but the Bash
+# configuration files are already up-to-date" (or Zsh, by shell). Nothing is
+# wrong and nothing is left to do, so that one message is dropped. Anything
+# else uv says when it fails is still printed.
+uv_update_shell() {
+  local out
+  out="$("$1" tool update-shell --quiet 2>&1)" && return 0
+  out="$(printf '%s\n' "$out" | grep -v 'configuration files are already up-to-date' || true)"
+  [ -z "$out" ] || printf '%s\n' "$out"
+  return 0
+}
+
+# refresh_install_state — re-read the install facts the checklist takes from
+# preflight: Homebrew, Pro Video Formats and Audacity.
+#
+# Preflight runs before the installs, so on a fresh Mac all three are recorded
+# as missing, and every formula and cask check goes through $BREW_OK. Left
+# alone, the summary of a first run would list everything it had just installed
+# as still to do, and report Audacity as "not installed" right after installing
+# and configuring it. Only ever turns a "missing" into "present", and always
+# returns 0: main() runs under set -e.
+refresh_install_state() {
+  command -v brew &>/dev/null && BREW_OK=true
+  pkgutil --pkg-info com.apple.pkg.ProVideoFormats &>/dev/null && PVF_OK=true
+  audacity_present && AUDACITY_OK=true
+  return 0
+}
 
 # resolve_mode <args…> — echo the setup flags present, normalised and deduped (a
-# space-separated subset of "fast full dryrun"); empty when none were given.
+# space-separated subset of "fast dryrun"); empty when none were given.
 resolve_mode() {
   local arg out=""
   for arg in "$@"; do
     case "$arg" in
     --fast) case " $out " in *" fast "*) ;; *) out="$out fast" ;; esac ;;
-    --full) case " $out " in *" full "*) ;; *) out="$out full" ;; esac ;;
     --dry-run) case " $out " in *" dryrun "*) ;; *) out="$out dryrun" ;; esac ;;
     esac
   done
   echo "${out# }"
-}
-
-usage() {
-  echo "Usage: load-mac.sh [--fast | --full | --dry-run]" >&2
-  echo "  Run with no flag in a terminal to run Fast, then continue on Full." >&2
 }
 
 # premiere_workspace_name <workspace.xml> — echo the workspace display name,
@@ -408,46 +455,32 @@ tidy_workdir() {
 set -euo pipefail
 
 # -----------------------------------------------------------------------------
-# Resolve the setup mode — prompt when run with no flag
+# Resolve the setup mode
 # -----------------------------------------------------------------------------
 
 MODES="$(resolve_mode "$@")"
 
 FAST=false
-FULL=false
 DRY_RUN=false
 case " $MODES " in *" fast "*) FAST=true ;; esac
-case " $MODES " in *" full "*) FULL=true ;; esac
 case " $MODES " in *" dryrun "*) DRY_RUN=true ;; esac
+# Two modes: --fast (the quick config only) and everything, which is what the
+# bare command runs. FULL is simply "not --fast"; it keeps a name of its own
+# because the package lists and the checklist ask for it.
+FULL=true
+$FAST && FULL=false
 
 # --machine-only: an internal re-invocation used by run_machine_via_admin. When
 # a standard (non-admin) user runs load, it re-invokes this script as an admin
 # with this flag to perform ONLY the machine-wide installs (Homebrew packages,
 # /Applications apps, ProVideoFormats) — never the per-user config, which must
-# stay with the original account. Not advertised in usage(); always paired with
-# --full.
+# stay with the original account. Internal: never passed by hand.
 MACHINE_ONLY=false
 for _arg in "$@"; do [ "$_arg" = "--machine-only" ] && MACHINE_ONLY=true; done
 
-# No flag given — run the Fast pass inline now (quick config), then pause and
-# continue into the Full pass in this same process (see the Dispatch section).
-# We need a terminal to prompt for that hand-off; under process substitution
-# stdin may be redirected, so probe /dev/tty rather than stdin. Bail if there is
-# none (e.g. CI) so we don't run a heavy install unattended.
-AUTO=false
-if [ -z "$MODES" ] && ! $MACHINE_ONLY; then
-  { exec 3<>/dev/tty; } 2>/dev/null || {
-    usage
-    exit 1
-  }
-  exec 3>&-
-  AUTO=true
-  FAST=true
-fi
-
 # Phase gates. run_fast applies lightweight config; run_slow does the
 # downloads/installs. Both run in this one process: the bare command runs Fast
-# inline then continues into Slow; --fast runs Fast only; --full runs both.
+# then Slow; --fast runs Fast only.
 RUN_FAST=true
 RUN_SLOW=true
 $FAST && RUN_SLOW=false
@@ -496,7 +529,7 @@ pkgutil --pkg-info com.apple.pkg.ProVideoFormats &>/dev/null 2>&1 && PVF_OK=true
 # phase to an admin via `su` (see run_machine_via_admin). Membership in the admin
 # group is what grants sudo on macOS.
 IS_ADMIN=false
-id -Gn 2>/dev/null | tr ' ' '\n' | grep -qx admin && IS_ADMIN=true
+grep -qx admin < <(id -Gn 2>/dev/null | tr ' ' '\n') && IS_ADMIN=true
 # Raw URL of this script, for the admin re-invocation.
 SELF_URL="https://raw.githubusercontent.com/lucuma13/load/main/src/load-mac.sh"
 # First mounted SCRATCH* volume, or "" if none.
@@ -585,7 +618,7 @@ power_settings_applied() {
 # depth.
 misterhorse_installed() { ls -d /Applications/*[Mm]ister*[Hh]orse* >/dev/null 2>&1; }
 flickerfree_installed() {
-  find "/Library/Application Support/Adobe/Common/Plug-ins" -iname "*flicker*free*" -print -quit 2>/dev/null | grep -q .
+  grep -q . < <(find "/Library/Application Support/Adobe/Common/Plug-ins" -iname "*flicker*free*" -print -quit 2>/dev/null)
 }
 
 # premdown_pkg_copy — true when prem-down's standalone .pkg build is on the
@@ -604,6 +637,7 @@ premdown_pkg_copy() { [ -f /usr/local/bin/prem-down ] && [ ! -L /usr/local/bin/p
 mediainfo_gui_external() { [ -d "/Applications/MediaInfo.app" ] && ! cask_installed mediainfo; }
 
 checklist() {
+  CHECKLIST_TODO=0 # each checklist is its own count — see would_run
   echo ""
 
   # Premiere Pro — shortcuts, workspace, preferences, media cache and the LUT
@@ -740,7 +774,7 @@ checklist() {
 # run_fast — lightweight preference changes only (no downloads/installs).
 # run_slow — everything that downloads or installs, plus the one Finder tweak
 # that needs python3 from Command Line Tools. The bare command runs run_fast
-# inline then continues into run_slow; --fast runs run_fast only and --full runs both.
+# then run_slow; --fast runs run_fast only.
 
 run_fast() {
   # System preferences
@@ -767,7 +801,7 @@ run_fast() {
   defaults write com.apple.dock orientation -string "bottom"
   defaults write com.apple.dock show-recents -bool false
   defaults write com.apple.dock tilesize -int 50
-  if pmset -g batt | grep -q "InternalBattery"; then # Laptops only
+  if grep -q "InternalBattery" < <(pmset -g batt); then # Laptops only
     defaults write com.apple.controlcenter BatteryShowPercentage -bool true
   fi
   defaults -currentHost write com.apple.Spotlight MenuItemHidden -int 1
@@ -779,7 +813,7 @@ run_fast() {
   # Keyboard layout — "ABC – Extended".
   local abc_ext='<dict><key>InputSourceKind</key><string>Keyboard Layout</string><key>KeyboardLayout ID</key><integer>-2</integer><key>KeyboardLayout Name</key><string>US Extended</string></dict>'
   local press_hold='<dict><key>Bundle ID</key><string>com.apple.PressAndHold</string><key>InputSourceKind</key><string>Non Keyboard Input Method</string></dict>'
-  defaults read com.apple.HIToolbox AppleEnabledInputSources 2>/dev/null | grep -q '"KeyboardLayout ID" = "-2"' ||
+  grep -q '"KeyboardLayout ID" = "-2"' < <(defaults read com.apple.HIToolbox AppleEnabledInputSources 2>/dev/null) ||
     defaults write com.apple.HIToolbox AppleEnabledInputSources -array-add "$abc_ext"
   defaults write com.apple.HIToolbox AppleSelectedInputSources -array "$press_hold" "$abc_ext"
   defaults write com.apple.HIToolbox AppleCurrentKeyboardLayoutInputSourceID -string "com.apple.keylayout.USExtended"
@@ -808,7 +842,7 @@ run_fast() {
 
   # Audacity — the spectrogram's frequency range. Catches an Audacity already on
   # the machine (however it was installed), so it applies in every mode, --fast
-  # included. A fresh machine where our own --full run is what installs Audacity
+  # included. A fresh machine where our own full run is what installs Audacity
   # is handled by the second call in run_slow.
   #
   # Safe on a never-launched Audacity whose domain does not exist yet: the write
@@ -1037,9 +1071,10 @@ plistlib.dump(p,open(path,'wb'))
     for pkg in $CORE_UV; do uv tool install "$pkg" --upgrade --quiet; done
     # Ensure uv-installed CLI tools (~/.local/bin) are on PATH. `uv tool
     # update-shell` detects the active shell and updates the right profile
-    # (safer than hardcoding ~/.zprofile). Idempotent. Export covers the current
+    # (safer than hardcoding ~/.zprofile). Idempotent — see uv_update_shell for
+    # the one complaint it makes on a repeat run. Export covers the current
     # session.
-    command -v uv &>/dev/null && uv tool update-shell --quiet || true
+    if command -v uv &>/dev/null; then uv_update_shell uv; fi
     export PATH="$HOME/.local/bin:$PATH"
   fi
 
@@ -1171,7 +1206,7 @@ PY
   fi
 
   # Audacity preferences, second pass. run_fast already covered an Audacity that
-  # was on the machine before this run; this catches the one the --full block
+  # was on the machine before this run; this catches the one the full-only block
   # just installed. Kept in the per-user phase because it writes into $HOME —
   # the admin sub-run must not run it or the settings would land in the admin's
   # home.
@@ -1274,8 +1309,8 @@ APPLESCRIPT
 }
 
 # -----------------------------------------------------------------------------
-# Dispatch — run_fast inline; the bare command then continues into the Full
-# pass, and run_slow does the downloads/installs.
+# Dispatch — run_fast, then (unless --fast) run_slow, which does the
+# downloads/installs.
 #
 # Wrapped in main() and invoked only on the very last line. Under `bash <(curl
 # …)` the script is read from the stream as it runs, so bash must parse this
@@ -1299,31 +1334,6 @@ main() {
 
   if $RUN_FAST; then run_fast; fi
 
-  if $AUTO; then
-    # Fast pass finished. Prompt, then continue into the Full pass in this same
-    # process — flip the mode flags so run_slow and the summary below behave as
-    # a full run. The single post-install summary at the end covers this Fast
-    # pass too.
-    exec 3<>/dev/tty
-    printf ""
-    printf '%s' "
-
-  ▶️  Fast loading is complete. Press (y) or Enter to continue on FULL mode " >&3
-    # A single keypress: y/Y continues without enter, and enter alone (an empty
-    # read) continues too. Anything else is ignored so a stray key can't skip
-    # the Full pass. A failed read (no tty) falls through rather than spinning.
-    while read -rsn1 key <&3; do
-      case "$key" in
-      "" | y | Y) break ;;
-      esac
-    done
-    echo ""
-    exec 3>&-
-    FAST=false
-    FULL=true
-    RUN_SLOW=true
-  fi
-
   if $RUN_SLOW; then run_slow; fi
 
   # Both passes are done, so anything still in the work dir is a keeper. Runs
@@ -1339,9 +1349,16 @@ main() {
     return 0
   fi
 
-  # Summary
+  # Summary. The install state is re-read first (see refresh_install_state). A
+  # 🚀 line left after that is a step this run set out to apply and did not, so
+  # the sign-off claims success only when the checklist printed none.
+  refresh_install_state
   checklist
-  echo "  🛼  You're ready to roll!"
+  if [ "$CHECKLIST_TODO" -gt 0 ]; then
+    echo "  ⚠️  Not everything applied — the 🚀 lines above are still to do."
+  else
+    echo "  🛼  You're ready to roll!"
+  fi
   echo ""
   echo "  ⚠️  Please restart the computer for all changes to take effect"
   echo ""

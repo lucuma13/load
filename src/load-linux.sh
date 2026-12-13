@@ -5,7 +5,7 @@
 # https://raw.githubusercontent.com/lucuma13/load/main/src/load-linux.sh)
 #
 # Process substitution is the recommended form — flags pass straight through,
-# e.g. `bash <(curl -fsSL …) --full`. The script's work is wrapped in main() and
+# e.g. `bash <(curl -fsSL …) --fast`. The script's work is wrapped in main() and
 # invoked on the last line, so bash reads and parses the whole script before
 # running anything: a truncated download can't half-execute.
 
@@ -17,7 +17,15 @@
 # functions without triggering the installer.
 # =============================================================================
 
-would_run() { echo "  🚀  $1"; }
+# How many 🚀 lines the checklist has printed. At the END of a run each one is a
+# step the run set out to apply and did not, so main() reads the count to decide
+# whether the sign-off may claim success. would_run is also a progress line
+# during the run, which is why checklist() starts the count afresh.
+CHECKLIST_TODO=0
+would_run() {
+  CHECKLIST_TODO=$((CHECKLIST_TODO + 1))
+  echo "  🚀  $1"
+}
 would_skip() { echo "  ⏩  $1"; }
 checking() { echo "  Checking $1..."; }
 
@@ -49,23 +57,42 @@ quiet_run() {
 # rest of the pass; quiet_run still surfaces the command's own output on failure.
 soft_run() { quiet_run "$@" || true; }
 
+# tty_usable — true when there is a terminal that can actually be opened.
+#
+# Testing that /dev/tty exists is not enough: the device node is there even when
+# the process has no controlling terminal (CI, cron, a one-shot `ssh host cmd`),
+# and opening it then fails. A redirect to it is a raw shell error ("No such
+# device or address") printed ahead of whatever the caller meant to say.
+tty_usable() { { : <>/dev/tty; } 2>/dev/null; }
+
+# uv_update_shell <uv> — put uv's tool directory (~/.local/bin) on PATH for
+# future shells, through `uv tool update-shell`. Always returns 0.
+#
+# On a repeat run started from a shell that has not loaded its rc files yet, uv
+# finds the directory missing from PATH and the rc files already carrying the
+# line, and reports that as an error (exit 2): "… is not in PATH, but the Bash
+# configuration files are already up-to-date" (or Zsh, by shell). Nothing is
+# wrong and nothing is left to do, so that one message is dropped. Anything
+# else uv says when it fails is still printed.
+uv_update_shell() {
+  local out
+  out="$("$1" tool update-shell --quiet 2>&1)" && return 0
+  out="$(printf '%s\n' "$out" | grep -v 'configuration files are already up-to-date' || true)"
+  [ -z "$out" ] || printf '%s\n' "$out"
+  return 0
+}
+
 # resolve_mode <args…> — echo the setup flags present, normalised and deduped (a
-# space-separated subset of "fast full dryrun"); empty when none were given.
+# space-separated subset of "fast dryrun"); empty when none were given.
 resolve_mode() {
   local arg out=""
   for arg in "$@"; do
     case "$arg" in
     --fast) case " $out " in *" fast "*) ;; *) out="$out fast" ;; esac ;;
-    --full) case " $out " in *" full "*) ;; *) out="$out full" ;; esac ;;
     --dry-run) case " $out " in *" dryrun "*) ;; *) out="$out dryrun" ;; esac ;;
     esac
   done
   echo "${out# }"
-}
-
-usage() {
-  echo "Usage: load-linux.sh [--fast | --full | --dry-run]" >&2
-  echo "  Run with no flag in a terminal to run Fast, then continue on Full." >&2
 }
 
 # Managed package lists (apt + uv). Kept above the guard so the test suite can
@@ -105,10 +132,14 @@ uv_bin() {
 
 uv_present() { [ -n "$(uv_bin)" ]; }
 
+# Checks like this read a command's output through `< <(…)` or `<<<`, never a
+# pipe. Under `set -o pipefail`, `cmd | grep -q` fails when grep finds its match
+# and exits while cmd is still writing: cmd dies of SIGPIPE, its 141 becomes the
+# pipeline's status, and a match reads as a miss (shellcheck SC2337).
 uv_installed() {
   local bin
   bin="$(uv_bin)"
-  [ -n "$bin" ] && "$bin" tool list 2>/dev/null | grep -Eq "^$1([[:space:]]|$)"
+  [ -n "$bin" ] && grep -Eq "^$1([[:space:]]|$)" < <("$bin" tool list 2>/dev/null)
 }
 
 chrome_installed() {
@@ -266,7 +297,7 @@ has_gschema() {
   if [ -z "$GSCHEMAS_CACHE" ]; then
     GSCHEMAS_CACHE="$(gsettings list-schemas 2>/dev/null || true)"
   fi
-  printf '%s\n' "$GSCHEMAS_CACHE" | grep -qxF "$1"
+  grep -qxF "$1" <<<"$GSCHEMAS_CACHE"
 }
 
 gnome_present() {
@@ -279,8 +310,8 @@ gnome_present() {
 # attributes (`date_modified` + reversed `true`).
 parse_downloads_sort() {
   local info="${1:-}"
-  printf '%s\n' "$info" | grep -Eq '^[[:space:]]*metadata::nautilus-icon-view-sort-by:[[:space:]]*date_modified$' &&
-    printf '%s\n' "$info" | grep -Eq '^[[:space:]]*metadata::nautilus-icon-view-sort-reversed:[[:space:]]*true$'
+  grep -Eq '^[[:space:]]*metadata::nautilus-icon-view-sort-by:[[:space:]]*date_modified$' <<<"$info" &&
+    grep -Eq '^[[:space:]]*metadata::nautilus-icon-view-sort-reversed:[[:space:]]*true$' <<<"$info"
 }
 
 downloads_sort_supported() {
@@ -323,28 +354,20 @@ tidy_workdir() {
 set -euo pipefail
 
 # -----------------------------------------------------------------------------
-# Resolve the setup mode — prompt when run with no flag
+# Resolve the setup mode
 # -----------------------------------------------------------------------------
 
 MODES="$(resolve_mode "$@")"
 
 FAST=false
-FULL=false
 DRY_RUN=false
 case " $MODES " in *" fast "*) FAST=true ;; esac
-case " $MODES " in *" full "*) FULL=true ;; esac
 case " $MODES " in *" dryrun "*) DRY_RUN=true ;; esac
-
-AUTO=false
-if [ -z "$MODES" ]; then
-  { exec 3<>/dev/tty; } 2>/dev/null || {
-    usage
-    exit 1
-  }
-  exec 3>&-
-  AUTO=true
-  FAST=true
-fi
+# Two modes: --fast (the quick config only) and everything, which is what the
+# bare command runs. FULL is simply "not --fast"; it keeps a name of its own
+# because the package lists and the checklist ask for it.
+FULL=true
+$FAST && FULL=false
 
 RUN_FAST=true
 RUN_SLOW=true
@@ -367,6 +390,7 @@ WORKDIR="$HOME/Downloads/load-linux"
 # -----------------------------------------------------------------------------
 
 checklist() {
+  CHECKLIST_TODO=0 # each checklist is its own count — see would_run
   echo ""
 
   # Audacity — preferences (spectrogram frequency range).
@@ -534,7 +558,7 @@ run_slow() {
     checking "uv tools"
     local pkg
     for pkg in $CORE_UV; do "$uv_exe" tool install "$pkg" --upgrade --quiet; done
-    "$uv_exe" tool update-shell --quiet || true
+    uv_update_shell "$uv_exe"
     export PATH="$HOME/.local/bin:$PATH"
   fi
 
@@ -551,7 +575,7 @@ run_slow() {
       sudo_cmd=(sudo)
     fi
 
-    if [ "${#sudo_cmd[@]}" -eq 0 ] || sudo -n true 2>/dev/null || { [ -e /dev/tty ] && sudo -v <>/dev/tty; }; then
+    if [ "${#sudo_cmd[@]}" -eq 0 ] || sudo -n true 2>/dev/null || { tty_usable && sudo -v <>/dev/tty; }; then
       checking "apt packages"
       soft_run "${sudo_cmd[@]}" apt-get update -qq
       soft_run "${sudo_cmd[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $apt_list
@@ -569,7 +593,7 @@ run_slow() {
     fi
   fi
 
-  # Second pass for Audacity in case --full just installed it above.
+  # Second pass for Audacity in case the full run just installed it above.
   apply_audacity_prefs
 }
 
@@ -590,30 +614,19 @@ main() {
 
   if $RUN_FAST; then run_fast; fi
 
-  if $AUTO; then
-    exec 3<>/dev/tty
-    printf ""
-    printf '%s' "
-
-  ▶️  Fast loading is complete. Press (y) or Enter to continue on FULL mode " >&3
-    while read -rsn1 key <&3; do
-      case "$key" in
-      "" | y | Y) break ;;
-      esac
-    done
-    echo ""
-    exec 3>&-
-    FAST=false
-    FULL=true
-    RUN_SLOW=true
-  fi
-
   if $RUN_SLOW; then run_slow; fi
 
   tidy_workdir "$WORKDIR"
 
+  # A 🚀 line left in the summary is a step this run set out to apply and did
+  # not (an install that failed, sudo that was not available), so the sign-off
+  # claims success only when the checklist printed none.
   checklist
-  echo "  🛼  You're ready to roll!"
+  if [ "$CHECKLIST_TODO" -gt 0 ]; then
+    echo "  ⚠️  Not everything applied — the 🚀 lines above are still to do."
+  else
+    echo "  🛼  You're ready to roll!"
+  fi
   echo ""
 }
 
