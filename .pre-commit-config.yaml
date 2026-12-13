@@ -31,7 +31,7 @@ repos:
       - id: check-shebang-scripts-are-executable
   # Spellcheck
   - repo: https://github.com/crate-ci/typos
-    rev: v1.52.2
+    rev: v1.53.0
     hooks:
       - id: typos
         args: [--force-exclude] # Flag only: removed default --write-changes
@@ -62,7 +62,7 @@ repos:
       - id: zizmor
   # Bash formatter
   - repo: https://github.com/scop/pre-commit-shfmt
-    rev: v3.14.1-1
+    rev: v3.15.0-1
     hooks:
       - id: shfmt
   # Bash linter
